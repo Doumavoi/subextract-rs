@@ -1,0 +1,23 @@
+[package]
+name = "subextract"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust Matroska (MKV) subtitle pre-extractor for Jellyfin/Infuse homelabs (zero FFmpeg dependency)"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+matroska-demuxer = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+walkdir = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = "s"
