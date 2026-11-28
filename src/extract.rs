@@ -1,16 +1,27 @@
 use crate::format::{Cue, render_ass, render_srt};
-use anyhow::Context;
+use anyhow::{Context, bail};
 use flate2::read::ZlibDecoder;
 use matroska_demuxer::{
-    ContentCompAlgo, ContentEncodingValue, Frame, MatroskaFile, TrackEntry, TrackType,
+    ContentCompAlgo, ContentEncodingValue, MatroskaFile, TrackEntry, TrackType,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-const READ_BUF_BYTES: usize = 4 * 1024 * 1024;
+/// 256 KiB buffer: small seeks stay in-buffer (0 syscalls), large video blocks lseek straight over.
+const READ_BUF_BYTES: usize = 256 * 1024;
+
+// Matroska / EBML element IDs
+const ID_EBML: u32 = 0x1A45_DFA3;
+const ID_SEGMENT: u32 = 0x1853_8067;
+const ID_CLUSTER: u32 = 0x1F43_B675;
+const ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
+const ID_BLOCK_GROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const ID_BLOCK_DURATION: u32 = 0x9B;
+const ID_SIMPLE_BLOCK: u32 = 0xA3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubCodec {
@@ -132,7 +143,6 @@ fn has_existing_external(dir: &Path, stem: &str, lang: &str, variant: SubVariant
         if !name.starts_with(&prefix) {
             continue;
         }
-        // Ensure next char after `<stem>.<lang>` is `.` (avoid matching `.fr` with `.fre` inconsistently)
         let rest = &lc[prefix.len()..];
         if !rest.starts_with('.') {
             continue;
@@ -169,6 +179,292 @@ fn decode_payload(raw: &[u8], plan: &PlannedTrack) -> anyhow::Result<Vec<u8>> {
     Ok(raw.to_vec())
 }
 
+// --- Zero-copy EBML Cluster scanner (seeks past all video/audio blocks!) ---
+
+fn read_byte<R: Read>(r: &mut R) -> std::io::Result<Option<u8>> {
+    let mut b = [0u8; 1];
+    match r.read(&mut b)? {
+        0 => Ok(None),
+        _ => Ok(Some(b[0])),
+    }
+}
+
+/// Read an EBML element ID (1..=4 bytes). Returns `Ok(None)` cleanly at EOF.
+fn read_ebml_id<R: Read>(r: &mut R) -> anyhow::Result<Option<(u32, usize)>> {
+    let Some(first) = read_byte(r)? else {
+        return Ok(None);
+    };
+    let lz = first.leading_zeros() as usize;
+    if lz > 3 {
+        bail!("invalid EBML element ID byte 0x{first:02x}");
+    }
+    let len = lz + 1;
+    let mut id = u32::from(first);
+    if len > 1 {
+        let mut rest = [0u8; 3];
+        r.read_exact(&mut rest[..len - 1])?;
+        for &byte in &rest[..len - 1] {
+            id = (id << 8) | u32::from(byte);
+        }
+    }
+    Ok(Some((id, len)))
+}
+
+/// Read an EBML VINT value (1..=8 bytes). Returns `(Some(val), len)` or `(None, len)` if unknown/all-1s.
+fn read_vint<R: Read>(r: &mut R) -> anyhow::Result<(Option<u64>, usize)> {
+    let first = read_byte(r)?.context("unexpected EOF reading EBML VINT")?;
+    let lz = first.leading_zeros() as usize;
+    if lz > 7 {
+        bail!("invalid EBML VINT byte 0x{first:02x}");
+    }
+    let len = lz + 1;
+    let mask = if len == 8 { 0 } else { (1u8 << (7 - lz)) - 1 };
+    let mut val = u64::from(first & mask);
+    let mut all_ones = (first & mask) == mask;
+    if len > 1 {
+        let mut rest = [0u8; 7];
+        r.read_exact(&mut rest[..len - 1])?;
+        for &byte in &rest[..len - 1] {
+            if byte != 0xFF {
+                all_ones = false;
+            }
+            val = (val << 8) | u64::from(byte);
+        }
+    }
+    if all_ones {
+        Ok((None, len))
+    } else {
+        Ok((Some(val), len))
+    }
+}
+
+fn read_uint_be<R: Read>(r: &mut R, size: u64) -> anyhow::Result<u64> {
+    if size > 8 {
+        bail!("EBML uint too large: {size}");
+    }
+    let mut buf = [0u8; 8];
+    let n = size as usize;
+    r.read_exact(&mut buf[8 - n..])?;
+    Ok(u64::from_be_bytes(buf))
+}
+
+trait FastSeek: Read + Seek {
+    fn skip_rel(&mut self, n: i64) -> std::io::Result<()>;
+}
+
+impl<R: Read + Seek> FastSeek for BufReader<R> {
+    fn skip_rel(&mut self, n: i64) -> std::io::Result<()> {
+        self.seek_relative(n)
+    }
+}
+
+#[cfg(test)]
+impl FastSeek for std::io::Cursor<Vec<u8>> {
+    fn skip_rel(&mut self, n: i64) -> std::io::Result<()> {
+        self.seek(SeekFrom::Current(n))?;
+        Ok(())
+    }
+}
+
+fn skip_bytes<R: FastSeek>(r: &mut R, n: u64) -> anyhow::Result<()> {
+    if n > 0 {
+        r.skip_rel(i64::try_from(n).context("skip offset overflow")?)?;
+    }
+    Ok(())
+}
+
+struct RawSubBlock {
+    track: u64,
+    timestamp: u64,
+    duration: Option<u64>,
+    data: Vec<u8>,
+}
+
+/// Read a Block/SimpleBlock header; if track is NOT in `wanted`, seek straight over its payload!
+fn parse_or_skip_block<R: FastSeek>(
+    r: &mut R,
+    size: u64,
+    cluster_ts: u64,
+    wanted: &HashSet<u64>,
+) -> anyhow::Result<Option<RawSubBlock>> {
+    if size < 4 {
+        skip_bytes(r, size)?;
+        return Ok(None);
+    }
+    let (track_opt, vint_len) = read_vint(r)?;
+    let remaining_after_track = size.saturating_sub(vint_len as u64);
+    let Some(track) = track_opt else {
+        skip_bytes(r, remaining_after_track)?;
+        return Ok(None);
+    };
+
+    if !wanted.contains(&track) {
+        // Fast path: skip 99.98% of the MKV (video & audio frames) via lseek!
+        skip_bytes(r, remaining_after_track)?;
+        return Ok(None);
+    }
+
+    if remaining_after_track < 3 {
+        skip_bytes(r, remaining_after_track)?;
+        return Ok(None);
+    }
+    let mut hdr = [0u8; 3];
+    r.read_exact(&mut hdr)?;
+    let rel_ts = i16::from_be_bytes([hdr[0], hdr[1]]);
+    let payload_len = (remaining_after_track - 3) as usize;
+    let mut data = vec![0u8; payload_len];
+    r.read_exact(&mut data)?;
+
+    let abs_ts = (cluster_ts as i64).saturating_add(i64::from(rel_ts)).max(0) as u64;
+    Ok(Some(RawSubBlock {
+        track,
+        timestamp: abs_ts,
+        duration: None,
+        data,
+    }))
+}
+
+fn scan_clusters<R: FastSeek>(
+    r: &mut R,
+    wanted: &HashSet<u64>,
+    timestamp_scale: u64,
+    planned: &HashMap<u64, PlannedTrack>,
+    cues_by_track: &mut HashMap<u64, Vec<Cue>>,
+    file_label: &Path,
+) -> anyhow::Result<()> {
+    r.seek(SeekFrom::Start(0))?;
+
+    // Locate Segment container
+    loop {
+        let Some((id, _)) = read_ebml_id(r)? else {
+            return Ok(());
+        };
+        let (size_opt, _) = read_vint(r)?;
+        if id == ID_SEGMENT {
+            break;
+        }
+        if id == ID_EBML
+            && let Some(sz) = size_opt
+        {
+            skip_bytes(r, sz)?;
+        } else if let Some(sz) = size_opt {
+            skip_bytes(r, sz)?;
+        }
+    }
+
+    // Iterate top-level children of Segment
+    while let Some((id, _)) = read_ebml_id(r)? {
+        let (size_opt, _) = read_vint(r)?;
+        if id != ID_CLUSTER {
+            let Some(sz) = size_opt else {
+                break;
+            };
+            skip_bytes(r, sz)?;
+            continue;
+        }
+
+        let cluster_end = match size_opt {
+            Some(sz) => Some(r.stream_position()? + sz),
+            None => None,
+        };
+        let mut cluster_ts: u64 = 0;
+
+        loop {
+            if let Some(end) = cluster_end
+                && r.stream_position()? >= end
+            {
+                break;
+            }
+            let elem_start = r.stream_position()?;
+            let Some((cid, _)) = read_ebml_id(r)? else {
+                return Ok(());
+            };
+            // Unknown-size Cluster ends when a new Segment-level element begins.
+            if cluster_end.is_none() && (cid == ID_CLUSTER || cid == ID_SEGMENT) {
+                r.seek(SeekFrom::Start(elem_start))?;
+                break;
+            }
+            let (csize_opt, _) = read_vint(r)?;
+            let Some(csize) = csize_opt else {
+                break;
+            };
+
+            match cid {
+                ID_CLUSTER_TIMESTAMP => {
+                    cluster_ts = read_uint_be(r, csize)?;
+                }
+                ID_SIMPLE_BLOCK => {
+                    if let Some(block) = parse_or_skip_block(r, csize, cluster_ts, wanted)? {
+                        push_cue(block, timestamp_scale, planned, cues_by_track, file_label);
+                    }
+                }
+                ID_BLOCK_GROUP => {
+                    let bg_end = r.stream_position()? + csize;
+                    let mut pending: Option<RawSubBlock> = None;
+                    let mut duration: Option<u64> = None;
+                    while r.stream_position()? < bg_end {
+                        let Some((bg_id, _)) = read_ebml_id(r)? else {
+                            break;
+                        };
+                        let (bg_sz_opt, _) = read_vint(r)?;
+                        let Some(bg_sz) = bg_sz_opt else {
+                            break;
+                        };
+                        match bg_id {
+                            ID_BLOCK => {
+                                pending = parse_or_skip_block(r, bg_sz, cluster_ts, wanted)?;
+                            }
+                            ID_BLOCK_DURATION => {
+                                duration = Some(read_uint_be(r, bg_sz)?);
+                            }
+                            _ => skip_bytes(r, bg_sz)?,
+                        }
+                    }
+                    if let Some(mut block) = pending {
+                        block.duration = duration;
+                        push_cue(block, timestamp_scale, planned, cues_by_track, file_label);
+                    }
+                }
+                _ => skip_bytes(r, csize)?,
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn push_cue(
+    block: RawSubBlock,
+    timestamp_scale: u64,
+    planned: &HashMap<u64, PlannedTrack>,
+    cues_by_track: &mut HashMap<u64, Vec<Cue>>,
+    file_label: &Path,
+) {
+    let Some(plan) = planned.get(&block.track) else {
+        return;
+    };
+    let payload_bytes = match decode_payload(&block.data, plan) {
+        Ok(b) => b,
+        Err(err) => {
+            warn!(file = %file_label.display(), track = plan.track_number, error = %err, "bad subtitle frame");
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&payload_bytes).into_owned();
+    let start_ms = block.timestamp.saturating_mul(timestamp_scale) / 1_000_000;
+    let dur_ms = block
+        .duration
+        .map(|d| d.saturating_mul(timestamp_scale) / 1_000_000)
+        .unwrap_or(2_000);
+    if let Some(list) = cues_by_track.get_mut(&block.track) {
+        list.push(Cue {
+            start_ms,
+            end_ms: start_ms.saturating_add(dur_ms),
+            payload: text,
+        });
+    }
+}
+
 pub fn extract_file(
     mkv_path: &Path,
     target_langs: &HashSet<String>,
@@ -182,18 +478,16 @@ pub fn extract_file(
 
     let file =
         File::open(mkv_path).with_context(|| format!("failed to open {}", mkv_path.display()))?;
-    let reader = BufReader::with_capacity(READ_BUF_BYTES, file);
-    let mut mkv = MatroskaFile::open(reader)
+    let mut reader = BufReader::with_capacity(READ_BUF_BYTES, file);
+    let mkv = MatroskaFile::open(&mut reader)
         .with_context(|| format!("failed to parse MKV header {}", mkv_path.display()))?;
 
     let timestamp_scale = mkv.info().timestamp_scale().get();
     let mut report = FileReport::default();
 
-    // Pick at most one best track per (lang, variant) to avoid creating duplicates.
     let mut selected_keys: HashSet<(String, SubVariant)> = HashSet::new();
     let mut planned: HashMap<u64, PlannedTrack> = HashMap::new();
 
-    // Prefer default tracks first when multiple tracks share the same (lang, variant).
     let mut candidates: Vec<&TrackEntry> = mkv
         .tracks()
         .iter()
@@ -271,6 +565,8 @@ pub fn extract_file(
         );
     }
 
+    drop(mkv);
+
     if planned.is_empty() {
         return Ok(report);
     }
@@ -291,43 +587,23 @@ pub fn extract_file(
     debug!(
         file = %mkv_path.display(),
         tracks = planned.len(),
-        "streaming MKV to extract subtitles"
+        "scanning MKV clusters (zero-copy skip over video/audio)"
     );
 
+    let wanted: HashSet<u64> = planned.keys().copied().collect();
     let mut cues_by_track: HashMap<u64, Vec<Cue>> = planned
         .keys()
         .map(|&id| (id, Vec::with_capacity(512)))
         .collect();
 
-    let mut frame = Frame::default();
-    while mkv
-        .next_frame(&mut frame)
-        .with_context(|| format!("failed reading frames from {}", mkv_path.display()))?
-    {
-        let Some(plan) = planned.get(&frame.track) else {
-            continue;
-        };
-        let payload_bytes = match decode_payload(&frame.data, plan) {
-            Ok(b) => b,
-            Err(err) => {
-                warn!(file = %mkv_path.display(), track = plan.track_number, error = %err, "bad subtitle frame");
-                continue;
-            }
-        };
-        let text = String::from_utf8_lossy(&payload_bytes).into_owned();
-        let start_ms = frame.timestamp.saturating_mul(timestamp_scale) / 1_000_000;
-        let dur_ms = frame
-            .duration
-            .map(|d| d.saturating_mul(timestamp_scale) / 1_000_000)
-            .unwrap_or(2_000);
-        if let Some(list) = cues_by_track.get_mut(&frame.track) {
-            list.push(Cue {
-                start_ms,
-                end_ms: start_ms.saturating_add(dur_ms),
-                payload: text,
-            });
-        }
-    }
+    scan_clusters(
+        &mut reader,
+        &wanted,
+        timestamp_scale,
+        &planned,
+        &mut cues_by_track,
+        mkv_path,
+    )?;
 
     for (track_id, plan) in planned {
         let cues = cues_by_track.remove(&track_id).unwrap_or_default();
@@ -362,6 +638,16 @@ pub fn extract_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn ebml_vint_size(val: usize) -> Vec<u8> {
+        if val < 127 {
+            vec![0x80 | (val as u8)]
+        } else {
+            let v = 0x4000u16 | (val as u16);
+            v.to_be_bytes().to_vec()
+        }
+    }
 
     #[test]
     fn normalizes_languages() {
@@ -406,5 +692,83 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_cluster_skipping_video_and_extracting_subtitle_blockgroup() {
+        // Build a synthetic Segment -> Cluster with:
+        //  - Timestamp = 1000
+        //  - SimpleBlock on track 1 (video, 500 zero bytes) -> skipped
+        //  - BlockGroup on track 3 (subtitle "Hello", rel_ts=500, duration=2500)
+        let mut cluster_body = Vec::new();
+        // Timestamp = 1000 (0x03E8)
+        cluster_body.push(0xE7);
+        cluster_body.extend(ebml_vint_size(2));
+        cluster_body.extend(1000u16.to_be_bytes());
+
+        // Video SimpleBlock on track 1
+        let mut vid_blk = vec![0x81, 0x00, 0x00, 0x80];
+        vid_blk.resize(4 + 500, 0xAA);
+        cluster_body.push(0xA3);
+        cluster_body.extend(ebml_vint_size(vid_blk.len()));
+        cluster_body.extend(vid_blk);
+
+        // Subtitle BlockGroup on track 3
+        let mut sub_blk = vec![0x83]; // track 3
+        sub_blk.extend(500i16.to_be_bytes()); // rel_ts = 500 -> abs 1500
+        sub_blk.push(0x00); // flags
+        sub_blk.extend(b"Hello world");
+
+        let mut bg_body = Vec::new();
+        bg_body.push(0xA1);
+        bg_body.extend(ebml_vint_size(sub_blk.len()));
+        bg_body.extend(sub_blk);
+        bg_body.push(0x9B); // BlockDuration = 2500
+        bg_body.extend(ebml_vint_size(2));
+        bg_body.extend(2500u16.to_be_bytes());
+
+        cluster_body.push(0xA0);
+        cluster_body.extend(ebml_vint_size(bg_body.len()));
+        cluster_body.extend(bg_body);
+
+        let mut seg_body = Vec::new();
+        seg_body.extend(ID_CLUSTER.to_be_bytes());
+        seg_body.extend(ebml_vint_size(cluster_body.len()));
+        seg_body.extend(cluster_body);
+
+        let mut raw = Vec::new();
+        raw.extend(ID_SEGMENT.to_be_bytes());
+        raw.extend(ebml_vint_size(seg_body.len()));
+        raw.extend(seg_body);
+
+        let mut cursor = Cursor::new(raw);
+        let wanted: HashSet<u64> = [3].into_iter().collect();
+        let mut planned = HashMap::new();
+        planned.insert(
+            3,
+            PlannedTrack {
+                track_number: 3,
+                codec: SubCodec::Srt,
+                codec_private: None,
+                output_path: PathBuf::from("test.en.srt"),
+                zlib_compressed: false,
+                header_strip: None,
+            },
+        );
+        let mut cues_by_track = HashMap::from([(3, Vec::new())]);
+        scan_clusters(
+            &mut cursor,
+            &wanted,
+            1_000_000,
+            &planned,
+            &mut cues_by_track,
+            Path::new("test.mkv"),
+        )
+        .unwrap();
+
+        assert_eq!(cues_by_track[&3].len(), 1);
+        assert_eq!(cues_by_track[&3][0].start_ms, 1500);
+        assert_eq!(cues_by_track[&3][0].end_ms, 4000);
+        assert_eq!(cues_by_track[&3][0].payload, "Hello world");
     }
 }
